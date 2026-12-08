@@ -344,6 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn attribute_completion_offers_synced_attributes() {
+        assert!(labels(&complete_at("<mjml |")).contains(&"owa".to_string()));
+        assert!(labels(&complete_at("<mj-button |")).contains(&"padding-top".to_string()));
+        assert_eq!(
+            labels(&complete_at("<mj-table role=\"|\"")),
+            vec!["none", "presentation"]
+        );
+    }
+
+    #[test]
     fn value_completion_empty_for_non_enum_attribute() {
         assert!(complete_at("<mj-image src=\"|\"").is_empty());
     }

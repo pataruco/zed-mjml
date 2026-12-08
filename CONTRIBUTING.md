@@ -30,7 +30,8 @@ zed-mjml/
 │   └── mjml-lsp/                   # MJML language server
 │       ├── Cargo.toml
 │       └── src/
-│           ├── main.rs             # LSP server (stdio transport, request routing, mrml pass)
+│           ├── main.rs             # LSP server (stdio transport, request routing)
+│           ├── mrml_pass.rs        # mrml pass (warning and error mapping, include anchoring)
 │           ├── rules.rs            # MJML component registry (tags, attributes, nesting, docs)
 │           ├── scanner.rs          # Lightweight tag scanner with byte positions
 │           ├── completion.rs       # Tag, attribute and value completion
@@ -62,7 +63,7 @@ The extension has two main parts:
 
 2. Language server (`crates/mjml-lsp/`). A Rust binary that validates MJML documents in two passes:
    - Tag scanner pass: scans the source text for MJML tags and checks the semantic rules (nesting, required attributes, unknown tags, singletons)
-   - mrml parser pass: uses [mrml](https://github.com/jdrouet/mrml) to catch structural XML errors such as unclosed tags and malformed markup. `mj-include` paths are resolved relative to the document
+   - mrml parser pass: uses [mrml](https://github.com/jdrouet/mrml) to catch structural XML errors such as unclosed tags and malformed markup, plus its warnings (duplicate attributes, stray elements under `<mjml>`). `mj-include` paths are resolved relative to the open document's directory, including paths written inside a partial. A finding the scanner pass already reported on the same tag is dropped, and a finding from an included file is anchored on the `<mj-include>` tag, because mrml's positions for it point into the other file
 
    A file without an `<mjml>` root is treated as an `mj-include` partial: its root-level tags skip the nesting rule and the mrml pass is skipped, because MJML grafts such fragments into the including document.
 
@@ -92,11 +93,12 @@ Edit `languages/mjml/injections.scm` to add or change embedded language support,
 
 ### LSP and diagnostics
 
-The validation logic is split across three modules in `crates/mjml-lsp/src/`:
+The validation logic is split across four modules in `crates/mjml-lsp/src/`:
 
 - `rules.rs`: MJML specification data (known tags, allowed parents, required attributes, typo suggestions by Levenshtein distance)
 - `scanner.rs`: byte-level tag scanner that extracts `TagInfo` structs with attributes and parent-child relationships
 - `validate.rs`: walks the scanned tags and produces `LintDiagnostic` results for nesting, required attributes, unknown tags and singletons. Fixable diagnostics (unknown tag, missing required attribute) also carry an optional `LintFix`
+- `mrml_pass.rs`: parses the document with mrml and maps its warnings and first error to diagnostics with readable messages. It also builds the "Remove duplicate attribute" fix. When bumping mrml, check new `WarningKind` and `Error` variants here, and re-check the attribute defaults in `rules.rs` against mrml's `render.rs` files
 
 Quick fixes are handled separately:
 
@@ -122,6 +124,7 @@ test/
 │   ├── attributes.mjml     — Component tags as defaults inside mj-attributes
 │   ├── default.mjml
 │   ├── full.mjml
+│   ├── html-attributes.mjml — mj-html-attributes, which mrml cannot parse
 │   ├── head-only.mjml
 │   ├── minimal.mjml
 │   ├── with-include.mjml   — Template that includes the partials below
@@ -140,6 +143,11 @@ test/
     ├── no-root.mjml        — Missing <mjml> root
     ├── text-in-image.mjml  — Text inside void element
     ├── multibyte-content.mjml — Curly quotes where the error snippet is cut
+    ├── duplicate-attrs.mjml — Attributes written twice (quick fix removes the second)
+    ├── unexpected-root-child.mjml — Elements directly under <mjml>
+    ├── include-html-head.mjml — HTML include in mj-head, unsupported by mrml
+    ├── include-with-warnings.mjml — A problem inside an included file
+    ├── partials/           — Partials used by the two include fixtures
     └── unclosed-tag.mjml   — Unclosed tags
 ```
 

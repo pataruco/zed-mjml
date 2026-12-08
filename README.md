@@ -19,12 +19,15 @@ Keyboard shortcuts in this document are for macOS. On Linux, use `Ctrl` where `C
 - Diagnostics: real-time error reporting from the built-in MJML language server (powered by [mrml](https://github.com/jdrouet/mrml)):
   - Nesting: reports elements placed inside the wrong parent, for example `<mj-text>` directly inside `<mj-section>`
   - Partials and defaults: files without an `<mjml>` root are treated as `mj-include` partials, and component tags inside `<mj-attributes>` are treated as default declarations, so neither is reported as a nesting error
-  - Includes: `<mj-include path="...">` is resolved relative to the current file, so a template split into partials validates as a whole
+  - Includes: `<mj-include path="...">` is resolved relative to the current file, so a template split into partials validates as a whole. A problem inside an included file is reported on the `<mj-include>` tag that pulls it in, naming the file
+  - Duplicate attributes: warns when an attribute is written twice on one tag (MJML keeps the first value)
+  - Stray elements: warns about elements placed directly inside `<mjml>`, which MJML ignores
   - Required attributes: warns about missing required attributes, for example `src` on `<mj-image>`
   - Unknown tags: flags unknown `mj-*` elements with "did you mean?" suggestions for typos
   - Singletons: errors on duplicate `<mj-head>` or `<mj-body>` elements
-  - Structural errors: reports XML syntax errors, unclosed tags and missing root elements
-- Quick fixes: one-click code actions that replace an unknown `mj-*` tag with its suggested correction or insert a missing required attribute
+  - Structural errors: reports XML syntax errors, unclosed tags, missing root elements, and elements or includes nested too deeply (for example an include cycle)
+  - Limits: `<mj-html-attributes>` and `<mj-include type="html">` inside `<mj-head>` are valid MJML that mrml cannot parse. They are not reported as errors, but structural checks stop for that file
+- Quick fixes: one-click code actions that replace an unknown `mj-*` tag with its suggested correction, insert a missing required attribute or remove a duplicate attribute
 - Completions: context-aware suggestions for tags (valid children ranked first), attributes and enumerated attribute values
 - Hover documentation: component and attribute docs with a link to the MJML reference
 - Snippets: shorthand prefixes like `mjsection`, `mjimage` and `mjml` expand to full MJML elements with tab stops

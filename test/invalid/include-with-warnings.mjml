@@ -1,0 +1,7 @@
+<!-- A problem that lives in an included file -->
+<!-- Expected: a warning on the <mj-include> tag naming partials/dup-attrs.mjml and the duplicated `align` attribute -->
+<mjml>
+  <mj-body>
+    <mj-include path="./partials/dup-attrs.mjml" />
+  </mj-body>
+</mjml>

@@ -1,0 +1,18 @@
+<!-- Attributes written twice on one tag -->
+<!-- Expected: a warning on each second occurrence, each with a "Remove duplicate attribute" quick fix -->
+<mjml>
+  <mj-body>
+    <mj-section>
+      <mj-column>
+        <mj-text font-size="12px" font-size="20px">The first value wins</mj-text>
+        <mj-button
+          href="https://example.com"
+          color="#ffffff"
+          color="#000000"
+        >
+          Duplicate on its own line
+        </mj-button>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

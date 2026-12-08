@@ -457,3 +457,508 @@ fn test_validate_mjml_valid_document_still_clean() {
     let diagnostics = validate_mjml(text, None);
     assert!(diagnostics.is_empty(), "valid document should have no diagnostics, got: {:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
 }
+
+// --- mrml 7 pass: readable warnings, quick fixes, include anchoring ---
+
+const BODY_OPEN: &str = "<mjml><mj-body><mj-section><mj-column>";
+const BODY_CLOSE: &str = "</mj-column></mj-section></mj-body></mjml>";
+
+fn messages(diagnostics: &[Diagnostic]) -> Vec<&str> {
+    diagnostics.iter().map(|d| d.message.as_str()).collect()
+}
+
+fn code_of(diagnostic: &Diagnostic) -> Option<&str> {
+    match diagnostic.code.as_ref()? {
+        lsp_types::NumberOrString::String(code) => Some(code),
+        lsp_types::NumberOrString::Number(_) => None,
+    }
+}
+
+/// The range of the `nth` (0-based) occurrence of `needle` in `text`.
+fn range_of(text: &str, needle: &str, nth: usize) -> Range {
+    let (start, _) = text.match_indices(needle).nth(nth).expect("needle is in text");
+    span_to_range(text, start, start + needle.len())
+}
+
+/// Applies the quick fix carried by `diagnostic` to `text`.
+fn apply_fix(text: &str, diagnostic: &Diagnostic) -> String {
+    let fix: code_action::DiagnosticFix =
+        serde_json::from_value(diagnostic.data.clone().expect("diagnostic carries a fix"))
+            .expect("fix payload");
+    assert_eq!(fix.title, "Remove duplicate attribute");
+    assert_eq!(fix.edits.len(), 1);
+    let edit = &fix.edits[0];
+    let start = position_to_offset(text, edit.range.start);
+    let end = position_to_offset(text, edit.range.end);
+    format!("{}{}{}", &text[..start], edit.new_text, &text[end..])
+}
+
+fn write_partial(dir: &std::path::Path, name: &str, content: &str) {
+    std::fs::write(dir.join("partials").join(name), content).expect("write partial");
+}
+
+const DUP_PARTIAL: &str =
+    "<mj-section><mj-column><mj-text align=\"left\" align=\"right\">hi</mj-text></mj-column></mj-section>";
+
+#[test]
+fn test_duplicate_attribute_is_readable_warning() {
+    let text = format!(
+        "{BODY_OPEN}<mj-text font-size=\"12px\" font-size=\"20px\">hi</mj-text>{BODY_CLOSE}"
+    );
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(code_of(d), Some("duplicate-attribute"));
+    assert_eq!(
+        d.message,
+        "Duplicate attribute `font-size` on `<mj-text>` — the first value is used and this one is ignored"
+    );
+    assert_eq!(d.range, range_of(&text, "font-size=\"20px\"", 0));
+    assert_eq!(d.tags, Some(vec![lsp_types::DiagnosticTag::UNNECESSARY]));
+}
+
+#[test]
+fn test_duplicate_attribute_fix_removes_second_occurrence() {
+    let text = format!(
+        "{BODY_OPEN}<mj-text font-size=\"12px\" font-size=\"20px\">hi</mj-text>{BODY_CLOSE}"
+    );
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(
+        apply_fix(&text, &diagnostics[0]),
+        format!("{BODY_OPEN}<mj-text font-size=\"12px\">hi</mj-text>{BODY_CLOSE}")
+    );
+}
+
+#[test]
+fn test_duplicate_attribute_fix_after_multibyte_text() {
+    let text = format!(
+        "{BODY_OPEN}<mj-text>«é😀»</mj-text><mj-text css-class=\"é\" align=\"left\" align=\"right\">hi</mj-text>{BODY_CLOSE}"
+    );
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let before = &text[..text.find("align=\"right\"").unwrap()];
+    let utf16_units = before.encode_utf16().count();
+    assert_eq!(diagnostics[0].range.start.character as usize, utf16_units);
+    assert_eq!(
+        apply_fix(&text, &diagnostics[0]),
+        format!(
+            "{BODY_OPEN}<mj-text>«é😀»</mj-text><mj-text css-class=\"é\" align=\"left\">hi</mj-text>{BODY_CLOSE}"
+        )
+    );
+}
+
+#[test]
+fn test_duplicate_attribute_fix_removes_own_line() {
+    let text = format!(
+        "{BODY_OPEN}<mj-text\r\n    align=\"left\"\r\n    align=\"right\"\r\n>hi</mj-text>{BODY_CLOSE}"
+    );
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(
+        apply_fix(&text, &diagnostics[0]),
+        format!("{BODY_OPEN}<mj-text\r\n    align=\"left\"\r\n>hi</mj-text>{BODY_CLOSE}")
+    );
+}
+
+#[test]
+fn test_duplicate_attribute_reported_for_each_extra_occurrence() {
+    let text = format!("{BODY_OPEN}<mj-text a=\"1\" a=\"2\" a=\"3\">hi</mj-text>{BODY_CLOSE}");
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(diagnostics.len(), 2, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, "a=\"2\"", 0));
+    assert_eq!(diagnostics[1].range, range_of(&text, "a=\"3\"", 0));
+    assert_eq!(
+        apply_fix(&text, &diagnostics[1]),
+        format!("{BODY_OPEN}<mj-text a=\"1\" a=\"2\">hi</mj-text>{BODY_CLOSE}")
+    );
+}
+
+#[test]
+fn test_unexpected_attribute_is_readable() {
+    let text = "<mjml foo=\"bar\"><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].message, "Unexpected attribute `foo` on `<mjml>`");
+    assert_eq!(code_of(&diagnostics[0]), Some("unexpected-attribute"));
+    assert_eq!(diagnostics[0].range, range_of(text, "foo=\"bar\"", 0));
+    assert_eq!(diagnostics[0].data, None);
+}
+
+#[test]
+fn test_non_mj_element_under_mjml_warns() {
+    let text = "<mjml><div>hi</div><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(code_of(d), Some("unexpected-element"));
+    assert_eq!(
+        d.message,
+        "Unexpected element `<div>` inside `<mjml>` — only `<mj-head>`, `<mj-body>` and `<mj-include>` are allowed here, so it is ignored"
+    );
+    assert_eq!(d.range, range_of(text, "<div>", 0));
+}
+
+#[test]
+fn test_misplaced_mj_element_under_mjml_reported_once() {
+    let text = "<mjml><mj-style>.a{}</mj-style><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(
+        messages(&diagnostics),
+        vec!["<mj-style> must be inside <mj-head>, but found inside <mjml>"]
+    );
+}
+
+#[test]
+fn test_unknown_mj_element_under_mjml_reported_once() {
+    let text = "<mjml><mj-foo /><mj-body /></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert!(diagnostics[0].message.starts_with("Unknown MJML element <mj-foo>"));
+}
+
+#[test]
+fn test_html_attributes_not_reported() {
+    // Official MJML that mrml has no element for (it fails with UnexpectedElement).
+    let text = "<mjml><mj-head><mj-html-attributes><mj-selector path=\".x\"><mj-html-attribute name=\"data-id\">42</mj-html-attribute></mj-selector></mj-html-attributes></mj-head><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert!(diagnostics.is_empty(), "got: {:?}", messages(&diagnostics));
+}
+
+#[test]
+fn test_html_attributes_in_included_head_not_reported() {
+    let dir = include_test_dir("include-html-attributes");
+    write_partial(
+        &dir,
+        "attrs.mjml",
+        "<mj-html-attributes><mj-selector path=\".x\"><mj-html-attribute name=\"a\">1</mj-html-attribute></mj-selector></mj-html-attributes>",
+    );
+    let text = "<mjml><mj-head><mj-include path=\"./partials/attrs.mjml\" /></mj-head><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert!(diagnostics.is_empty(), "got: {:?}", messages(&diagnostics));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_other_unexpected_head_element_still_errors() {
+    let text = "<mjml><mj-head><mj-text>x</mj-text></mj-head><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.starts_with("Unexpected element `mj-text` inside `<mj-head>`")),
+        "got: {:?}",
+        messages(&diagnostics)
+    );
+}
+
+#[test]
+fn test_include_warning_anchored_on_include_tag() {
+    let dir = include_test_dir("include-warning");
+    write_partial(&dir, "dup.mjml", DUP_PARTIAL);
+    let text = "<mjml>\n<mj-body>\n<mj-include path=\"./partials/dup.mjml\" />\n</mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.range, range_of(text, "<mj-include path=\"./partials/dup.mjml\" />", 0));
+    assert_eq!(
+        d.message,
+        "In included file `./partials/dup.mjml`: duplicate attribute `align` — the first value is used"
+    );
+    assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(code_of(d), Some("duplicate-attribute"));
+    assert_eq!(d.data, None, "a fix cannot edit another file");
+    assert_eq!(d.tags, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_error_anchored_on_include_tag() {
+    let dir = include_test_dir("include-error");
+    write_partial(
+        &dir,
+        "bad.mjml",
+        "<mj-section><mj-column><mj-image src=\"x\">bad</mj-image></mj-column></mj-section>",
+    );
+    let text = "<mjml>\n<mj-body>\n<mj-include path=\"./partials/bad.mjml\" />\n</mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(d.range, range_of(text, "<mj-include path=\"./partials/bad.mjml\" />", 0));
+    assert_eq!(d.message, "In included file `./partials/bad.mjml`: unexpected content");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_same_path_twice_reports_on_each_tag() {
+    let dir = include_test_dir("include-twice");
+    write_partial(&dir, "dup.mjml", DUP_PARTIAL);
+    let include = "<mj-include path=\"./partials/dup.mjml\" />";
+    let text = format!("<mjml><mj-body>{include}\n{include}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 2, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, include, 0));
+    assert_eq!(diagnostics[1].range, range_of(&text, include, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_error_lands_on_the_failing_include() {
+    // The same partial is fine in the body but its second inclusion never happens
+    // because a different one fails first: the error names the failing file.
+    let dir = include_test_dir("include-second-fails");
+    write_partial(&dir, "ok.mjml", "<mj-section><mj-column></mj-column></mj-section>");
+    write_partial(
+        &dir,
+        "bad.mjml",
+        "<mj-section><mj-column><mj-image src=\"x\">bad</mj-image></mj-column></mj-section>",
+    );
+    let ok = "<mj-include path=\"./partials/ok.mjml\" />";
+    let bad = "<mj-include path=\"./partials/bad.mjml\" />";
+    let text = format!("<mjml><mj-body>{ok}{bad}{ok}{bad}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, bad, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_nested_include_anchors_on_sole_root_include() {
+    let dir = include_test_dir("include-nested");
+    write_partial(&dir, "dup.mjml", DUP_PARTIAL);
+    write_partial(
+        &dir,
+        "outer.mjml",
+        "<mj-wrapper><mj-include path=\"./partials/dup.mjml\" /></mj-wrapper>",
+    );
+    let include = "<mj-include path=\"./partials/outer.mjml\" />";
+    let text = format!("<mjml><mj-body>{include}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, include, 0));
+    assert!(
+        diagnostics[0].message.starts_with("In included file `./partials/dup.mjml`: duplicate attribute"),
+        "got: {}",
+        diagnostics[0].message
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_nested_include_with_several_root_includes_falls_back_to_start() {
+    let dir = include_test_dir("include-nested-many");
+    write_partial(&dir, "dup.mjml", DUP_PARTIAL);
+    write_partial(&dir, "ok.mjml", "<mj-section><mj-column></mj-column></mj-section>");
+    write_partial(
+        &dir,
+        "outer.mjml",
+        "<mj-wrapper><mj-include path=\"./partials/dup.mjml\" /></mj-wrapper>",
+    );
+    let text = "<mjml><mj-body><mj-include path=\"./partials/ok.mjml\" /><mj-include path=\"./partials/outer.mjml\" /></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, Range::new(Position::new(0, 0), Position::new(0, 0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_missing_include_inside_partial() {
+    let dir = include_test_dir("include-nested-missing");
+    write_partial(
+        &dir,
+        "outer.mjml",
+        "<mj-wrapper><mj-include path=\"./partials/nope.mjml\" /></mj-wrapper>",
+    );
+    let include = "<mj-include path=\"./partials/outer.mjml\" />";
+    let text = format!("<mjml><mj-body>{include}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, include, 0));
+    assert!(
+        diagnostics[0].message.starts_with(
+            "In included file `./partials/outer.mjml`: failed to load include `./partials/nope.mjml`: "
+        ),
+        "got: {}",
+        diagnostics[0].message
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_missing_include_covers_whole_tag_and_names_path_once() {
+    let dir = include_test_dir("include-missing-range");
+    let include = "<mj-include path=\"./partials/nope.mjml\" />";
+    let text = format!("<mjml><mj-body>{include}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    assert_eq!(diagnostics[0].range, range_of(&text, include, 0));
+    assert_eq!(diagnostics[0].message.matches("nope.mjml").count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_inside_mj_attributes() {
+    let dir = include_test_dir("include-in-attributes");
+    write_partial(&dir, "all.mjml", "<mj-all color=\"red\" color=\"blue\" />");
+    let include = "<mj-include path=\"./partials/all.mjml\" />";
+    let text = format!(
+        "<mjml><mj-head><mj-attributes>{include}</mj-attributes></mj-head><mj-body></mj-body></mjml>"
+    );
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(
+        messages(&diagnostics),
+        vec!["In included file `./partials/all.mjml`: duplicate attribute `color` — the first value is used"]
+    );
+    assert_eq!(diagnostics[0].range, range_of(&text, include, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_origin_warning_not_deduplicated_against_root_lint() {
+    // The misplaced <mj-style> lint starts at byte 6 of the root document. The
+    // partial's warning span is relative to the partial and must not be compared.
+    let dir = include_test_dir("include-offset-collision");
+    write_partial(&dir, "child.mjml", "<mj-raw></mj-raw><div>stray</div>");
+    let text = "<mjml><mj-style>.a{}</mj-style><mj-include path=\"./partials/child.mjml\" /><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.starts_with("In included file `./partials/child.mjml`: unexpected element")),
+        "got: {:?}",
+        messages(&diagnostics)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_css_inline_include_is_clean() {
+    let dir = include_test_dir("include-css-inline");
+    write_partial(&dir, "head.css", ".a { color: red; }");
+    let text = "<mjml><mj-head><mj-include path=\"./partials/head.css\" type=\"css\" css-inline=\"inline\" /></mj-head><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert!(diagnostics.is_empty(), "got: {:?}", messages(&diagnostics));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_unsupported_include_kind_is_warning() {
+    let dir = include_test_dir("include-html-head");
+    write_partial(&dir, "head.html", "<style>.a{}</style>");
+    let include = "<mj-include path=\"./partials/head.html\" type=\"html\" />";
+    let text = format!("<mjml><mj-head>{include}</mj-head><mj-body></mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
+    assert_eq!(code_of(d), Some("unsupported-include-kind"));
+    assert_eq!(d.range, range_of(&text, include, 0));
+    assert_eq!(
+        d.message,
+        "mrml cannot validate `<mj-include type=\"html\">` here — structural checks stop at this include"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_include_cycle_reports_depth_limit() {
+    let dir = include_test_dir("include-cycle");
+    write_partial(
+        &dir,
+        "loop.mjml",
+        "<mj-wrapper><mj-include path=\"./partials/loop.mjml\" /></mj-wrapper>",
+    );
+    let include = "<mj-include path=\"./partials/loop.mjml\" />";
+    let text = format!("<mjml><mj-body>{include}</mj-body></mjml>");
+    let diagnostics = validate_mjml(&text, Some(&dir));
+    assert_eq!(diagnostics.len(), 1, "got: {:?}", messages(&diagnostics));
+    let d = &diagnostics[0];
+    assert_eq!(d.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(d.range, range_of(&text, include, 0));
+    assert_eq!(
+        d.message,
+        "Includes or elements are nested too deeply while loading `./partials/loop.mjml` — check for an `mj-include` cycle (limits: 8 chained includes, 64 nested elements)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_element_depth_limit_reported() {
+    let text = format!(
+        "{BODY_OPEN}<mj-text>{}x{}</mj-text>{BODY_CLOSE}",
+        "<div>".repeat(70),
+        "</div>".repeat(70)
+    );
+    let diagnostics = validate_mjml(&text, None);
+    assert_eq!(
+        messages(&diagnostics),
+        vec!["Elements are nested too deeply — structural validation stops at 64 nested elements"]
+    );
+    assert_eq!(diagnostics[0].range, Range::new(Position::new(0, 0), Position::new(0, 0)));
+}
+
+#[test]
+fn test_mrml_missing_attribute_not_reported_twice() {
+    let text = "<mjml><mj-head><mj-attributes><mj-class color=\"red\" /></mj-attributes></mj-head><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(
+        messages(&diagnostics),
+        vec!["<mj-class> is missing required attribute \"name\""]
+    );
+}
+
+#[test]
+fn test_mrml_missing_include_path_not_reported_twice() {
+    let text = "<mjml><mj-body><mj-include /></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, None);
+    assert_eq!(
+        messages(&diagnostics),
+        vec!["<mj-include> is missing required attribute \"path\""]
+    );
+}
+
+#[test]
+fn test_root_level_include_is_clean() {
+    let dir = include_test_dir("include-root-level");
+    write_partial(&dir, "head.mjml", "<mj-head><mj-title>Hi</mj-title></mj-head>");
+    let text = "<mjml><mj-include path=\"./partials/head.mjml\" /><mj-body></mj-body></mjml>";
+    let diagnostics = validate_mjml(text, Some(&dir));
+    assert!(diagnostics.is_empty(), "got: {:?}", messages(&diagnostics));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rules_attributes_are_known_to_mrml() {
+    // For the tags whose attributes mrml checks strictly, every attribute the
+    // completion table offers must be accepted by mrml without a warning.
+    let cases = [
+        ("mjml", "<mjml @ATTRS@><mj-body></mj-body></mjml>"),
+        ("mj-font", "<mjml><mj-head><mj-font @ATTRS@ /></mj-head><mj-body></mj-body></mjml>"),
+        ("mj-breakpoint", "<mjml><mj-head><mj-breakpoint @ATTRS@ /></mj-head><mj-body></mj-body></mjml>"),
+        ("mj-style", "<mjml><mj-head><mj-style @ATTRS@>.a{}</mj-style></mj-head><mj-body></mj-body></mjml>"),
+    ];
+    for (tag, template) in cases {
+        let attrs: Vec<String> = rules::component(tag)
+            .expect("known tag")
+            .attributes
+            .iter()
+            .map(|attr| {
+                let value = match attr.ty {
+                    rules::AttrType::Enum(values) => values[0],
+                    rules::AttrType::Measure => "480px",
+                    _ => "x",
+                };
+                format!("{}=\"{value}\"", attr.name)
+            })
+            .collect();
+        let text = template.replace("@ATTRS@", &attrs.join(" "));
+        let diagnostics = validate_mjml(&text, None);
+        assert!(
+            !diagnostics.iter().any(|d| d.message.starts_with("Unexpected attribute")),
+            "{tag}: {:?}",
+            messages(&diagnostics)
+        );
+    }
+}

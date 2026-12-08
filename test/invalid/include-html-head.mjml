@@ -1,0 +1,14 @@
+<!-- An HTML include inside mj-head, which mrml cannot parse -->
+<!-- Expected: one warning on the <mj-include> tag saying structural checks stop there -->
+<mjml>
+  <mj-head>
+    <mj-include path="./partials/head.html" type="html" />
+  </mj-head>
+  <mj-body>
+    <mj-section>
+      <mj-column>
+        <mj-text>Hello</mj-text>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

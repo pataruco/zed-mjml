@@ -15,7 +15,6 @@ pub struct TagInfo {
 #[derive(Debug, Clone)]
 pub struct AttrInfo {
     pub name: String,
-    #[cfg_attr(not(test), expect(dead_code))]
     pub value: Option<String>,
     /// Byte range of the attribute name in the source.
     pub name_span: (usize, usize),
