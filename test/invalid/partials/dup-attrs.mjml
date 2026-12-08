@@ -1,0 +1,6 @@
+<!-- Body partial with a duplicated attribute; reported on the tag that includes it -->
+<mj-section>
+  <mj-column>
+    <mj-text align="left" align="right">Included text</mj-text>
+  </mj-column>
+</mj-section>

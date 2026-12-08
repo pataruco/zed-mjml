@@ -1,0 +1,26 @@
+version: 2
+updates:
+  # The Zed extension (root crate) and the language server keep separate lockfiles.
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /crates/mjml-lsp
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      cargo-patch-and-minor:
+        update-types:
+          - minor
+          - patch
+
+  # The composite action lives outside .github/workflows, so it is listed explicitly.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/prepare
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci(deps)

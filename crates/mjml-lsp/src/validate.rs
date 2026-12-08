@@ -10,6 +10,19 @@ pub enum Severity {
     Warning,
 }
 
+/// The rule a lint diagnostic comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// A tag is not inside one of its allowed parents.
+    Nesting,
+    /// A required attribute, named here, is absent.
+    MissingAttribute(&'static str),
+    /// An `mj-*` tag that is not an MJML element.
+    UnknownTag,
+    /// A second `<mj-head>` or `<mj-body>`.
+    Singleton,
+}
+
 /// An automatic fix for a lint diagnostic.
 #[derive(Debug, Clone)]
 pub struct LintFix {
@@ -23,6 +36,7 @@ pub struct LintFix {
 pub struct LintDiagnostic {
     /// Byte range in the source text to underline.
     pub span: (usize, usize),
+    pub rule: Rule,
     pub severity: Severity,
     pub message: String,
     pub fix: Option<LintFix>,
@@ -61,6 +75,7 @@ fn check_singleton(tag: &TagInfo, count: &mut u32, diagnostics: &mut Vec<LintDia
     if *count > 1 {
         diagnostics.push(LintDiagnostic {
             span: tag.tag_span,
+            rule: Rule::Singleton,
             severity: Severity::Error,
             message: format!(
                 "Duplicate <{0}> — only one <{0}> is allowed per document",
@@ -85,6 +100,7 @@ pub fn validate_tags(_text: &str, tags: &[TagInfo]) -> Vec<LintDiagnostic> {
         // (`<mj-text padding="0" />`), not an instance, so structural rules don't apply.
         let is_attr_decl = tag.name != "mj-all"
             && tag.name != "mj-class"
+            && tag.name != "mj-include"
             && inside_attributes(tags, tag);
 
         // Rule 4: Singleton enforcement
@@ -115,6 +131,7 @@ pub fn validate_tags(_text: &str, tags: &[TagInfo]) -> Vec<LintDiagnostic> {
             });
             diagnostics.push(LintDiagnostic {
                 span: tag.tag_span,
+                rule: Rule::UnknownTag,
                 severity: Severity::Warning,
                 message: msg,
                 fix,
@@ -139,6 +156,7 @@ pub fn validate_tags(_text: &str, tags: &[TagInfo]) -> Vec<LintDiagnostic> {
                     .join(" or ");
                 diagnostics.push(LintDiagnostic {
                     span: tag.tag_span,
+                    rule: Rule::Nesting,
                     severity: Severity::Error,
                     message: format!(
                         "<{}> must be inside {}, but found inside <{}>",
@@ -158,6 +176,7 @@ pub fn validate_tags(_text: &str, tags: &[TagInfo]) -> Vec<LintDiagnostic> {
                     let insert_at = tag.tag_span.0 + 1 + tag.name.len();
                     diagnostics.push(LintDiagnostic {
                         span: tag.tag_span,
+                        rule: Rule::MissingAttribute(attr_name),
                         severity: Severity::Warning,
                         message: format!(
                             "<{}> is missing required attribute \"{}\"",
@@ -474,6 +493,39 @@ mod tests {
     fn test_is_partial_false_for_plain_html() {
         let tags = scan_tags("<div><p>hello</p></div>");
         assert!(!is_partial(&tags));
+    }
+
+    // --- mj-include is a real element wherever mrml accepts one ---
+
+    #[test]
+    fn test_include_missing_path_warns_with_fix() {
+        let diags = validate("<mjml><mj-body><mj-include /></mj-body></mjml>");
+        let d = diags
+            .iter()
+            .find(|d| d.message.contains("\"path\""))
+            .expect("should report the missing path");
+        assert_eq!(d.rule, Rule::MissingAttribute("path"));
+        assert_eq!(d.fix.as_ref().expect("carries a fix").edits[0].1, " path=\"\"");
+    }
+
+    #[test]
+    fn test_include_missing_path_inside_attributes_warns() {
+        let diags = validate("<mjml><mj-head><mj-attributes><mj-include /></mj-attributes></mj-head><mj-body></mj-body></mjml>");
+        assert_eq!(diags.len(), 1, "got: {diags:?}");
+        assert_eq!(diags[0].rule, Rule::MissingAttribute("path"));
+    }
+
+    #[test]
+    fn test_include_missing_path_in_partial_warns() {
+        let diags = validate("<mj-section><mj-include /></mj-section>");
+        assert_eq!(diags.len(), 1, "got: {diags:?}");
+        assert_eq!(diags[0].rule, Rule::MissingAttribute("path"));
+    }
+
+    #[test]
+    fn test_include_placement_matches_mrml() {
+        let diags = validate("<mjml><mj-include path=\"a\" /><mj-head><mj-attributes><mj-include path=\"b\" /></mj-attributes></mj-head><mj-body><mj-wrapper><mj-include path=\"c\" /><mj-section><mj-include path=\"d\" /></mj-section></mj-wrapper></mj-body></mjml>");
+        assert!(diags.is_empty(), "got: {diags:?}");
     }
 
     #[test]

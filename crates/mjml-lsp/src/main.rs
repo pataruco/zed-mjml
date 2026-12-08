@@ -5,6 +5,7 @@
 mod code_action;
 mod completion;
 mod hover;
+mod mrml_pass;
 mod rules;
 mod scanner;
 mod validate;
@@ -14,8 +15,6 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use lsp_server::{Connection, Message, Notification, Response};
-use mrml::prelude::parser::loader::{IncludeLoader, IncludeLoaderError};
-use mrml::prelude::parser::{ParserOptions, WarningKind};
 use lsp_types::notification::Notification as _;
 use lsp_types::request::{CodeActionRequest, Completion, HoverRequest, Request as _};
 use lsp_types::{
@@ -214,32 +213,30 @@ fn document_dir(uri: &Uri) -> Option<PathBuf> {
     Path::new(path.as_ref()).parent().map(Path::to_path_buf)
 }
 
-/// Resolves `mj-include` paths relative to the including document's directory,
-/// mirroring how the MJML CLI resolves them.
-#[derive(Debug)]
-struct DocumentIncludeLoader {
-    base_dir: PathBuf,
-}
-
-impl IncludeLoader for DocumentIncludeLoader {
-    fn resolve(&self, path: &str) -> Result<String, IncludeLoaderError> {
-        std::fs::read_to_string(self.base_dir.join(path))
-            .map_err(|err| IncludeLoaderError::new(path, err.kind()))
-    }
-}
-
 /// Validates the MJML document using both the tag scanner (semantic rules)
 /// and mrml parser (structural rules). Returns all diagnostics.
 ///
 /// `base_dir` is the document's directory, used to resolve `mj-include` paths.
 /// Without it, includes cannot be loaded and are reported as such.
 fn validate_mjml(text: &str, base_dir: Option<&Path>) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
     // Pass 1: Tag scanner + MJML semantic validation
     let tags = scanner::scan_tags(text);
-    let lint_diagnostics = validate::validate_tags(text, &tags);
-    for lint in lint_diagnostics {
+    let lints = validate::validate_tags(text, &tags);
+
+    // Pass 2: mrml structural validation (skipped for partials, which have no root to parse)
+    let mrml_diagnostics = if validate::is_partial(&tags) {
+        Vec::new()
+    } else {
+        mrml_pass::run(&mrml_pass::PassInput {
+            text,
+            tags: &tags,
+            base_dir,
+            lints: &lints,
+        })
+    };
+
+    let mut diagnostics = Vec::new();
+    for lint in lints {
         let range = span_to_range(text, lint.span.0, lint.span.1);
         let severity = match lint.severity {
             validate::Severity::Error => DiagnosticSeverity::ERROR,
@@ -272,60 +269,7 @@ fn validate_mjml(text: &str, base_dir: Option<&Path>) -> Vec<Diagnostic> {
             data,
         });
     }
-
-    // Pass 2: mrml structural validation (skipped for partials, which have no root to parse)
-    if validate::is_partial(&tags) {
-        return diagnostics;
-    }
-    let parsed = base_dir.map_or_else(
-        || mrml::parse(text),
-        |dir| {
-            let options = ParserOptions {
-                include_loader: Box::new(DocumentIncludeLoader {
-                    base_dir: dir.to_path_buf(),
-                }),
-            };
-            mrml::parse_with_options(text, &options)
-        },
-    );
-    match parsed {
-        Ok(output) => {
-            for warning in output.warnings {
-                // `inline="inline"` is valid MJML; whether this build can inline CSS
-                // only matters when rendering, which the LSP never does.
-                if matches!(warning.kind, WarningKind::InlineStyleUnsupported) {
-                    continue;
-                }
-                let range = span_to_range(text, warning.span.start, warning.span.end);
-                diagnostics.push(Diagnostic {
-                    range,
-                    severity: Some(DiagnosticSeverity::WARNING),
-                    code: None,
-                    code_description: None,
-                    source: Some("mjml".to_string()),
-                    message: warning.to_string(),
-                    related_information: None,
-                    tags: None,
-                    data: None,
-                });
-            }
-        }
-        Err(err) => {
-            let (range, message) = error_to_range_and_message(text, &err);
-            diagnostics.push(Diagnostic {
-                range,
-                severity: Some(DiagnosticSeverity::ERROR),
-                code: None,
-                code_description: None,
-                source: Some("mjml".to_string()),
-                message,
-                related_information: None,
-                tags: None,
-                data: None,
-            });
-        }
-    }
-
+    diagnostics.extend(mrml_diagnostics);
     diagnostics
 }
 
@@ -369,104 +313,6 @@ fn find_parent_tag(text: &str, byte_offset: usize) -> Option<String> {
             continue;
         }
         return Some(tag_name);
-    }
-}
-
-/// Extracts position information from a mrml parser error and returns a
-/// Range and human-friendly error message suitable for an LSP diagnostic.
-fn error_to_range_and_message(text: &str, err: &mrml::prelude::parser::Error) -> (Range, String) {
-    use mrml::prelude::parser::Error;
-
-    match err {
-        Error::UnexpectedElement { position, .. } => {
-            let range = span_to_range(text, position.start, position.end);
-            let snippet = snippet_at(text, position.start, position.end);
-            let parent = find_parent_tag(text, position.start);
-            let message = match (snippet.is_empty(), parent) {
-                (true, _) => "Unexpected element".to_string(),
-                (false, Some(tag)) => format!(
-                    "Unexpected element `{snippet}` inside `<{tag}>` — `<{tag}>` cannot contain this element"
-                ),
-                (false, None) => format!(
-                    "Unexpected element: `{snippet}` is not valid here"
-                ),
-            };
-            (range, message)
-        }
-        Error::UnexpectedToken { position, .. } => {
-            let range = span_to_range(text, position.start, position.end);
-            let snippet = snippet_at(text, position.start, position.end);
-            let parent = find_parent_tag(text, position.start);
-            let message = match (snippet.is_empty(), parent) {
-                (true, _) => "Unexpected token".to_string(),
-                (false, Some(tag)) => format!(
-                    "Unexpected content inside `<{tag}>` — `<{tag}>` cannot contain `{snippet}`"
-                ),
-                (false, None) => format!("Unexpected token: `{snippet}` is not valid here"),
-            };
-            (range, message)
-        }
-        Error::InvalidAttribute { position, .. } => {
-            let range = span_to_range(text, position.start, position.end);
-            let snippet = snippet_at(text, position.start, position.end);
-            let message = if snippet.is_empty() {
-                "Invalid attribute".to_string()
-            } else {
-                format!("Invalid attribute in `{snippet}`")
-            };
-            (range, message)
-        }
-        Error::InvalidFormat { position, .. } => {
-            let range = span_to_range(text, position.start, position.end);
-            let snippet = snippet_at(text, position.start, position.end);
-            let message = if snippet.is_empty() {
-                "Invalid format".to_string()
-            } else {
-                format!("Invalid format in `{snippet}`")
-            };
-            (range, message)
-        }
-        Error::MissingAttribute { name, position, .. } => {
-            let range = span_to_range(text, position.start, position.end);
-            let snippet = snippet_at(text, position.start, position.end);
-            let message = if snippet.is_empty() {
-                format!("Missing required attribute `{name}`")
-            } else {
-                format!("Missing required attribute `{name}` on `{snippet}`")
-            };
-            (range, message)
-        }
-        Error::IncludeLoaderError {
-            position, source, ..
-        } => {
-            let range = span_to_range(text, position.start, position.end);
-            let message = format!("Failed to load include `{}`: {source}", source.path);
-            (range, message)
-        }
-        // htmlparser errors carry a TextPos with 1-based row/col.
-        Error::ParserError { source, .. } => {
-            let pos = source.pos();
-            // htmlparser TextPos is 1-based; LSP Position is 0-based.
-            let lsp_pos = Position::new(pos.row.saturating_sub(1), pos.col.saturating_sub(1));
-            let range = Range::new(lsp_pos, lsp_pos);
-            let message = format!("Syntax error: {source}");
-            (range, message)
-        }
-        Error::EndOfStream { .. } => {
-            let range = Range::new(Position::new(0, 0), Position::new(0, 0));
-            (
-                range,
-                "Unexpected end of file — check for unclosed tags".to_string(),
-            )
-        }
-        Error::SizeLimit { .. } => {
-            let range = Range::new(Position::new(0, 0), Position::new(0, 0));
-            (range, "Document exceeds the maximum size limit".to_string())
-        }
-        Error::NoRootNode => {
-            let range = Range::new(Position::new(0, 0), Position::new(0, 0));
-            (range, "Missing `<mjml>` root element".to_string())
-        }
     }
 }
 

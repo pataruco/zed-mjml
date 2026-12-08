@@ -1,0 +1,13 @@
+<!-- Elements placed directly under <mjml> -->
+<!-- Expected: a warning on <div> (ignored by MJML), one nesting error on <mj-style>, and a warning on the unknown `foo` attribute -->
+<mjml foo="bar">
+  <div>Stray HTML outside the body</div>
+  <mj-style>.red { color: red; }</mj-style>
+  <mj-body>
+    <mj-section>
+      <mj-column>
+        <mj-text>Hello</mj-text>
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>
