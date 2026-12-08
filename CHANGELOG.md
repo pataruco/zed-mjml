@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/pataruco/zed-mjml/compare/zed-mjml-v0.3.1...zed-mjml-v0.4.0) (2026-12-08)
+
+
+### Features
+
+* **lsp:** upgrade to mrml 7 with readable warnings, duplicate-attribute fix and include anchoring ([#26](https://github.com/pataruco/zed-mjml/issues/26)) ([a8bca12](https://github.com/pataruco/zed-mjml/commit/a8bca121a03bc8fb903f990a6598bda9f678a865))
+
 ## [0.3.1](https://github.com/pataruco/zed-mjml/compare/zed-mjml-v0.3.0...zed-mjml-v0.3.1) (2026-10-04)
 
 
